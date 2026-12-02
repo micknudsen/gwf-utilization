@@ -207,8 +207,10 @@ def _all_rows(
 
 
 def _parse_sort_fields(
-    ctx: click.Context, param: click.Parameter, value: str
+    ctx: click.Context, param: click.Parameter, value: str | None
 ) -> tuple[str, ...]:
+    if value is None:
+        return ()
     choice = click.Choice(SORT_FIELDS)
     return tuple(
         choice.convert(field.strip(), param, ctx) for field in value.split(",")
@@ -221,17 +223,13 @@ def _parse_sort_fields(
 )
 @click.option(
     "--sort-by",
-    default="average",
     callback=_parse_sort_fields,
-    show_default=True,
     help=f"Sort by comma-separated fields in priority order: {', '.join(SORT_FIELDS)}.",
 )
 @click.option(
     "--sort-direction",
     type=click.Choice(["ascending", "descending"]),
-    default="ascending",
-    show_default=True,
-    help="Set the direction for all sort fields.",
+    help="Sort ascending (default) or descending. Used alone, sorts by average.",
 )
 @click.argument("targets", nargs=-1)
 @pass_context
@@ -240,7 +238,7 @@ def utilization(
     targets: tuple[str, ...],
     include_incomplete: bool,
     sort_by: tuple[str, ...],
-    sort_direction: str,
+    sort_direction: str | None,
 ) -> None:
     """Report allocated and used Slurm resources for workflow TARGETS."""
     if ctx.backend != "slurm":
@@ -268,8 +266,10 @@ def utilization(
         ]
         rows = [_ReportRow(job.name, job.state, job) for job in get_jobs(job_ids)]
 
-    descending = sort_direction == "descending"
-    rows.sort(key=lambda row: row.sort_key(sort_by, descending))
+    if sort_by or sort_direction:
+        fields = sort_by or ("average",)
+        descending = sort_direction == "descending"
+        rows.sort(key=lambda row: row.sort_key(fields, descending))
     table = Texttable()
     table.set_deco(Texttable.BORDER | Texttable.HEADER | Texttable.VLINES)
     table.set_max_width(0)

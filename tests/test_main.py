@@ -54,7 +54,7 @@ def accounted_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Conte
     workflow_file.write_text(
         "from gwf import Workflow\n"
         "gwf = Workflow()\n"
-        "for name in ['Done', 'Retry', 'Failed', 'Active', 'Queued', 'New']:\n"
+        "for name in ['Retry', 'Done', 'Failed', 'Active', 'Queued', 'New']:\n"
         "    gwf.target(name, inputs=[], outputs=[f'{name}.txt']) << 'true'\n",
         encoding="utf-8",
     )
@@ -132,11 +132,17 @@ def test_utilization_shows_status_and_available_usage(
 @pytest.mark.parametrize(
     ("options", "expected"),
     [
-        ([], ["Done", "Retry"]),
+        ([], ["Retry", "Done"]),
+        (["--sort-by", "average"], ["Done", "Retry"]),
+        (["--sort-direction", "ascending"], ["Done", "Retry"]),
         (["--sort-direction", "descending"], ["Retry", "Done"]),
         # Both CPU percentages round to 6.7 in the report.
         (["--sort-by", "cpu"], ["Retry", "Done"]),
-        (["--all"], ["Done", "Retry", "Active", "Failed", "Queued", "New"]),
+        (["--all"], ["Retry", "Done", "Failed", "Active", "Queued", "New"]),
+        (
+            ["--all", "--sort-by", "average"],
+            ["Done", "Retry", "Active", "Failed", "Queued", "New"],
+        ),
         (
             ["--all", "--sort-by", "cpu,memory,walltime"],
             ["Retry", "Failed", "Done", "Active", "Queued", "New"],
