@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from inspect import signature
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +64,11 @@ def utilization(ctx: Any, targets: tuple[str, ...]) -> None:
         raise GWFError("Utilization plugin only works for Slurm backend!")
 
     workflow = Workflow.from_context(ctx)
-    graph = Graph.from_targets(workflow.targets, fs=CachedFilesystem())
+    # gwf 2 requires a filesystem argument. gwf 3 removed it.
+    if "fs" in signature(Graph.from_targets).parameters:
+        graph = Graph.from_targets(workflow.targets, fs=CachedFilesystem())
+    else:
+        graph = Graph.from_targets(workflow.targets)
     matches = graph.targets.values()
     if targets:
         matches = filter_names(matches, targets)
