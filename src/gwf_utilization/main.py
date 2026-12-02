@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import math
+import sys
 from collections.abc import Iterator
-from dataclasses import dataclass
 from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NamedTuple
 
 import click
 from gwf import Workflow
@@ -48,20 +49,44 @@ HEADERS = (
 SORT_FIELDS = ("average", "cpu", "memory", "walltime")
 
 
-@dataclass(frozen=True)
-class _ReportRow:
+class _ReportRow(NamedTuple):
     target: str
     status: str
-    job: Job | None
+    cores: int | None = None
+    allocated_walltime_seconds: int | None = None
+    used_walltime_seconds: int | None = None
+    allocated_memory_bytes: int | None = None
+    used_memory_bytes: int | None = None
+    allocated_cpu_seconds: int | None = None
+    used_cpu_seconds: int | None = None
+    walltime_percent: float | None = None
+    memory_percent: float | None = None
+    cpu_percent: float | None = None
+
+    @classmethod
+    def from_job(cls, target: str, status: str, job: Job | None) -> _ReportRow:
+        if job is None:
+            return cls(target, status)
+        return cls(
+            target=target,
+            status=status,
+            cores=job.allocated_cores,
+            allocated_walltime_seconds=job.allocated_time_per_core,
+            used_walltime_seconds=job.used_walltime,
+            allocated_memory_bytes=job.allocated_memory,
+            used_memory_bytes=job.used_memory,
+            allocated_cpu_seconds=job.allocated_cpu_time,
+            used_cpu_seconds=job.used_cpu_time,
+            walltime_percent=job.walltime_utilization,
+            memory_percent=job.memory_utilization,
+            cpu_percent=job.cpu_utilization,
+        )
 
     def sort_key(self, fields: tuple[str, ...], descending: bool) -> tuple[float, ...]:
-        if self.job is None:
-            return (math.inf,) * len(fields)
-
         values = {
-            "cpu": self.job.cpu_utilization,
-            "memory": self.job.memory_utilization,
-            "walltime": self.job.walltime_utilization,
+            "cpu": self.cpu_percent,
+            "memory": self.memory_percent,
+            "walltime": self.walltime_percent,
         }
         if "average" in fields:
             available = [value for value in values.values() if value is not None]
@@ -120,22 +145,20 @@ def _format_percentage(value: float | None) -> str:
     return "-" if value is None else f"{value:.1f}"
 
 
-def _metrics(job: Job | None) -> tuple[str, ...]:
-    if job is None:
-        return ("-",) * (len(HEADERS) - 2)
-
-    cores = job.allocated_cores
+def _table_cells(row: _ReportRow) -> tuple[str, ...]:
     return (
-        "-" if cores is None else str(cores),
-        pretty_time(job.allocated_time_per_core),
-        pretty_time(job.used_walltime),
-        pretty_size(job.allocated_memory),
-        pretty_size(job.used_memory),
-        pretty_time(job.allocated_cpu_time),
-        pretty_time(job.used_cpu_time),
-        _format_percentage(job.walltime_utilization),
-        _format_percentage(job.memory_utilization),
-        _format_percentage(job.cpu_utilization),
+        row.target,
+        row.status,
+        "-" if row.cores is None else str(row.cores),
+        pretty_time(row.allocated_walltime_seconds),
+        pretty_time(row.used_walltime_seconds),
+        pretty_size(row.allocated_memory_bytes),
+        pretty_size(row.used_memory_bytes),
+        pretty_time(row.allocated_cpu_seconds),
+        pretty_time(row.used_cpu_seconds),
+        _format_percentage(row.walltime_percent),
+        _format_percentage(row.memory_percent),
+        _format_percentage(row.cpu_percent),
     )
 
 
@@ -201,7 +224,7 @@ def _all_rows(
         label = status.name
         if status == Status.FAILED and job is not None and job.state != label:
             label = f"{label} ({job.state})"
-        yield _ReportRow(
+        yield _ReportRow.from_job(
             target.name, label, None if status == Status.SUBMITTED else job
         )
 
@@ -221,6 +244,10 @@ def _parse_sort_fields(
 @click.option(
     "--all", "include_incomplete", is_flag=True, help="Include incomplete targets."
 )
+@click.option("--json", "as_json", is_flag=True, help="Write a JSON array of records.")
+@click.option(
+    "--parseable", is_flag=True, help="Write tab-separated rows with a header."
+)
 @click.option(
     "--sort-by",
     callback=_parse_sort_fields,
@@ -237,10 +264,14 @@ def utilization(
     ctx: Any,
     targets: tuple[str, ...],
     include_incomplete: bool,
+    as_json: bool,
+    parseable: bool,
     sort_by: tuple[str, ...],
     sort_direction: str | None,
 ) -> None:
     """Report allocated and used Slurm resources for workflow TARGETS."""
+    if as_json and parseable:
+        raise click.UsageError("Choose only one of --json and --parseable.")
     if ctx.backend != "slurm":
         raise GWFError("Utilization plugin only works for Slurm backend!")
 
@@ -264,12 +295,23 @@ def utilization(
             for target in matches
             if target.name in tracked_jobs
         ]
-        rows = [_ReportRow(job.name, job.state, job) for job in get_jobs(job_ids)]
+        rows = [
+            _ReportRow.from_job(job.name, job.state, job) for job in get_jobs(job_ids)
+        ]
 
     if sort_by or sort_direction:
         fields = sort_by or ("average",)
         descending = sort_direction == "descending"
         rows.sort(key=lambda row: row.sort_key(fields, descending))
+    if as_json:
+        click.echo(json.dumps([row._asdict() for row in rows], indent=2))
+        return
+    if parseable:
+        writer = csv.writer(sys.stdout, dialect="excel-tab")
+        writer.writerow(_ReportRow._fields)
+        writer.writerows(rows)
+        return
+
     table = Texttable()
     table.set_deco(Texttable.BORDER | Texttable.HEADER | Texttable.VLINES)
     table.set_max_width(0)
@@ -278,5 +320,5 @@ def utilization(
     table.set_cols_dtype(["t"] * len(HEADERS))
     table.header(HEADERS)
     for row in rows:
-        table.add_row((row.target, row.status, *_metrics(row.job)))
+        table.add_row(_table_cells(row))
     click.echo(table.draw())
