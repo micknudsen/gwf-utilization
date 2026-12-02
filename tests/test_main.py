@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import io
 import json
 import subprocess
 from pathlib import Path
@@ -164,6 +166,64 @@ def test_utilization_sort_order(accounted_workflow, options, expected) -> None:
         if line.startswith("|")
     ]
     assert names == ["Target", *expected]
+
+
+@pytest.mark.parametrize("flag", ["--json", "--parseable"])
+def test_machine_readable_report(accounted_workflow, flag) -> None:
+    result = CliRunner().invoke(
+        utilization,
+        [flag, "--all", "--sort-by", "average", "Retry", "Done", "Queued"],
+        obj=accounted_workflow,
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0
+    expected = {
+        "target": "Done",
+        "status": "COMPLETED",
+        "cores": 1,
+        "allocated_walltime_seconds": 6000,
+        "used_walltime_seconds": 480,
+        "allocated_memory_bytes": 2**30,
+        "used_memory_bytes": 2**29,
+        "allocated_cpu_seconds": 6000,
+        "used_cpu_seconds": 401,
+        "walltime_percent": 8.0,
+        "memory_percent": 50.0,
+        "cpu_percent": 401 / 6000 * 100,
+    }
+    if flag == "--json":
+        rows = json.loads(result.output)
+        assert rows[0] == expected
+        missing = None
+    else:
+        rows = list(csv.DictReader(io.StringIO(result.output), dialect="excel-tab"))
+        assert rows[0] == {key: str(value) for key, value in expected.items()}
+        missing = ""
+    assert [row["target"] for row in rows] == ["Done", "Retry", "Queued"]
+    assert rows[-1]["status"] == "SUBMITTED"
+    assert all(
+        rows[-1][field] == missing for field in expected.keys() - {"target", "status"}
+    )
+
+
+@pytest.mark.parametrize("flag", ["--json", "--parseable"])
+def test_machine_readable_empty_report(accounted_workflow, flag) -> None:
+    result = CliRunner().invoke(utilization, [flag, "New"], obj=accounted_workflow)
+    assert result.exit_code == 0
+    if flag == "--json":
+        assert json.loads(result.output) == []
+    else:
+        (header,) = csv.reader(io.StringIO(result.output), dialect="excel-tab")
+        assert header[:2] == ["target", "status"]
+        assert len(header) == 12
+
+
+def test_machine_readable_flags_conflict(accounted_workflow) -> None:
+    result = CliRunner().invoke(
+        utilization, ["--json", "--parseable"], obj=accounted_workflow
+    )
+    assert result.exit_code == 2
+    assert "Choose only one of --json and --parseable" in result.output
 
 
 @pytest.mark.parametrize(

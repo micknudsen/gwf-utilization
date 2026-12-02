@@ -46,6 +46,24 @@ For multiple sort fields, list them in priority order. For example,
 `gwf utilization --sort-by cpu,memory,walltime` uses memory to break CPU ties,
 then walltime to break any remaining ties. Sorting uses the unrounded percentages.
 
+### Machine-readable reports
+
+Use `--json` to write a JSON array with one object per target, or `--parseable`
+to write tab-separated values (TSV) with a header. Both formats support the
+same target patterns, `--all`, and sorting options as the default table.
+
+```bash
+gwf utilization --json > run-1.json
+gwf utilization --parseable --all > run-1.tsv
+```
+
+JSON keys match the TSV column names. The report includes `target`, `status`,
+and `cores`. The time and memory columns use the prefixes `allocated_` and
+`used_` with `walltime_seconds`, `cpu_seconds`, and `memory_bytes`.
+`walltime_percent`, `memory_percent`, and `cpu_percent` contain unrounded
+percentages. Missing measurements appear as `null` in JSON and empty fields
+in TSV. A report with no rows produces `[]` or just the TSV header.
+
 The recommended way to install **gwf-utilization** is via [conda](https://docs.conda.io/), using the `micknudsen` channel:
 
 ```bash
