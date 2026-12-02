@@ -6,7 +6,7 @@ dependencies:
   - python>=3.15.2
   - pip
   - conda-build
-  - gwf >=2
+  - gwf >=3
   - pytest
   - ruff
   - pip:
