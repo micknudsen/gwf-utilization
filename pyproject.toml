@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gwf-utilization"
-version = "1.0.2"
+version = "1.1.0"
 description = "Report utilization of allocated resources in a gwf workflow."
 readme = "README.md"
 requires-python = ">=3.10"
