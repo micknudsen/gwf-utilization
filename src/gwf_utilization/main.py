@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Iterator
+from dataclasses import dataclass
 from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +45,34 @@ HEADERS = (
     "Memory %",
     "CPU %",
 )
+SORT_FIELDS = ("average", "cpu", "memory", "walltime")
+
+
+@dataclass(frozen=True)
+class _ReportRow:
+    target: str
+    status: str
+    job: Job | None
+
+    def sort_key(self, fields: tuple[str, ...], descending: bool) -> tuple[float, ...]:
+        if self.job is None:
+            return (math.inf,) * len(fields)
+
+        values = {
+            "cpu": self.job.cpu_utilization,
+            "memory": self.job.memory_utilization,
+            "walltime": self.job.walltime_utilization,
+        }
+        if "average" in fields:
+            available = [value for value in values.values() if value is not None]
+            values["average"] = sum(available) / len(available) if available else None
+
+        # A missing measurement sorts last in either direction.
+        direction = -1 if descending else 1
+        return tuple(
+            math.inf if values[field] is None else direction * values[field]
+            for field in fields
+        )
 
 
 def pretty_time(time_in_seconds: int | None) -> str:
@@ -127,7 +156,7 @@ def _all_rows(
     fs: CachedFilesystem,
     matches: list[Target],
     tracked_jobs: dict[str, str],
-) -> Iterator[tuple[str, ...]]:
+) -> Iterator[_ReportRow]:
     if not matches:
         return
 
@@ -172,16 +201,47 @@ def _all_rows(
         label = status.name
         if status == Status.FAILED and job is not None and job.state != label:
             label = f"{label} ({job.state})"
-        yield target.name, label, *_metrics(None if status == Status.SUBMITTED else job)
+        yield _ReportRow(
+            target.name, label, None if status == Status.SUBMITTED else job
+        )
+
+
+def _parse_sort_fields(
+    ctx: click.Context, param: click.Parameter, value: str
+) -> tuple[str, ...]:
+    choice = click.Choice(SORT_FIELDS)
+    return tuple(
+        choice.convert(field.strip(), param, ctx) for field in value.split(",")
+    )
 
 
 @click.command()
 @click.option(
     "--all", "include_incomplete", is_flag=True, help="Include incomplete targets."
 )
+@click.option(
+    "--sort-by",
+    default="average",
+    callback=_parse_sort_fields,
+    show_default=True,
+    help=f"Sort by comma-separated fields in priority order: {', '.join(SORT_FIELDS)}.",
+)
+@click.option(
+    "--sort-direction",
+    type=click.Choice(["ascending", "descending"]),
+    default="ascending",
+    show_default=True,
+    help="Set the direction for all sort fields.",
+)
 @click.argument("targets", nargs=-1)
 @pass_context
-def utilization(ctx: Any, targets: tuple[str, ...], include_incomplete: bool) -> None:
+def utilization(
+    ctx: Any,
+    targets: tuple[str, ...],
+    include_incomplete: bool,
+    sort_by: tuple[str, ...],
+    sort_direction: str,
+) -> None:
     """Report allocated and used Slurm resources for workflow TARGETS."""
     if ctx.backend != "slurm":
         raise GWFError("Utilization plugin only works for Slurm backend!")
@@ -198,22 +258,25 @@ def utilization(ctx: Any, targets: tuple[str, ...], include_incomplete: bool) ->
         matches = list(filter_names(matches, targets))
 
     tracked_jobs = load_tracked_jobs(ctx.working_dir)
-    rows = [HEADERS]
     if include_incomplete:
-        rows.extend(_all_rows(ctx, graph, fs, matches, tracked_jobs))
+        rows = list(_all_rows(ctx, graph, fs, matches, tracked_jobs))
     else:
         job_ids = [
             tracked_jobs[target.name]
             for target in matches
             if target.name in tracked_jobs
         ]
-        rows.extend((job.name, job.state, *_metrics(job)) for job in get_jobs(job_ids))
+        rows = [_ReportRow(job.name, job.state, job) for job in get_jobs(job_ids)]
 
+    descending = sort_direction == "descending"
+    rows.sort(key=lambda row: row.sort_key(sort_by, descending))
     table = Texttable()
     table.set_deco(Texttable.BORDER | Texttable.HEADER | Texttable.VLINES)
     table.set_max_width(0)
-    table.set_header_align("l" * len(rows[0]))
+    table.set_header_align("l" * len(HEADERS))
     table.set_cols_align(["l", "l", *("r" for _ in HEADERS[2:])])
-    table.set_cols_dtype(["t"] * len(rows[0]))
-    table.add_rows(rows)
+    table.set_cols_dtype(["t"] * len(HEADERS))
+    table.header(HEADERS)
+    for row in rows:
+        table.add_row((row.target, row.status, *_metrics(row.job)))
     click.echo(table.draw())
