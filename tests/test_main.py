@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -45,6 +46,82 @@ def test_utilization_filters_tracked_jobs_by_target(
     assert result.exit_code == 0
     assert "Walltime Used" in result.output
     get_jobs.assert_called_once_with(["12345"])
+
+
+@pytest.mark.parametrize("include_all", [False, True])
+def test_utilization_shows_status_and_available_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_all: bool
+) -> None:
+    workflow_file = tmp_path / "workflow.py"
+    workflow_file.write_text(
+        "from gwf import Workflow\n"
+        "gwf = Workflow()\n"
+        "for name in ['Done', 'Retry', 'Failed', 'Active', 'Queued', 'New']:\n"
+        "    gwf.target(name, inputs=[], outputs=[f'{name}.txt']) << 'true'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Done.txt").touch()
+    state_directory = tmp_path / ".gwf"
+    state_directory.mkdir()
+    (state_directory / "slurm-backend-tracked.json").write_text(
+        json.dumps(
+            {"Done": "1", "Retry": "2", "Failed": "3", "Active": "4", "Queued": "5"}
+        ),
+        encoding="utf-8",
+    )
+    path, workflow_object = find_workflow(str(workflow_file))
+    context = Context(str(tmp_path), {}, "slurm", path, workflow_object)
+    header = "JobName|JobID|State|NCPUS|Elapsed|TotalCPU|Timelimit|ReqMem|MaxRSS|NNodes"
+    records = {
+        "1": (
+            "Done|1|COMPLETED|1|00:00:10|00:00:04|00:01:00|1Gn||1\n"
+            "batch|1.batch|COMPLETED|1|00:00:10|00:00:04||1Gn|512M|1\n"
+        ),
+        "2": (
+            "Retry|2|COMPLETED|1|00:00:10|00:00:04|00:01:00|1Gn||1\n"
+            "batch|2.batch|COMPLETED|1|00:00:10|00:00:04||1Gn|512M|1\n"
+        ),
+        "3": (
+            "Failed|3|TIMEOUT|1|00:01:00|00:00:40|00:01:00|1Gn||1\n"
+            "batch|3.batch|CANCELLED by 1000|1|00:01:00|00:00:40||1Gn|768M|1\n"
+        ),
+        "4": "Active|4|RUNNING|1|00:00:08|00:00:00|00:01:00|1Gn||1\n",
+        "5": "Queued|5|PENDING|1|00:00:00|00:00:00|Partition_Limit|1Gn||0\n",
+    }
+
+    def sacct(args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, f"{header}\n{records[args[-1]]}")
+
+    monkeypatch.setattr("gwf_utilization.accounting.subprocess.run", sacct)
+    result = CliRunner().invoke(
+        utilization,
+        ["--all"] if include_all else [],
+        obj=context,
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 0
+    rows = {}
+    for line in result.output.splitlines():
+        if line.startswith("|"):
+            target, *cells = (cell.strip() for cell in line.split("|")[1:-1])
+            rows[target] = cells
+
+    assert rows.pop("Target")[0] == "Status"
+    assert rows["Done"][0] == "COMPLETED"
+    assert rows["Retry"][5] == "512.0 MB"
+    if include_all:
+        assert rows["Retry"][0] == "SHOULDRUN"
+        assert rows["Failed"][0] == "FAILED (TIMEOUT)"
+        assert rows["Failed"][5] == "768.0 MB"
+        assert rows["Active"][0] == "RUNNING"
+        assert rows["Active"][3] == "00:00:08"
+        assert rows["Active"][5] == rows["Active"][7] == "-"
+        assert rows["Queued"] == ["SUBMITTED"] + ["-"] * 10
+        assert rows["New"] == ["SHOULDRUN"] + ["-"] * 10
+    else:
+        assert set(rows) == {"Done", "Retry"}
+        assert rows["Retry"][0] == "COMPLETED"
 
 
 @pytest.mark.parametrize(
