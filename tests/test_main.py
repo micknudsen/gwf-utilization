@@ -2,11 +2,49 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from click.testing import CliRunner
+from gwf.core import Context
 from gwf.exceptions import GWFError
+from gwf.utils import find_workflow
 
-from gwf_utilization.main import load_tracked_jobs, pretty_size, pretty_time
+from gwf_utilization.main import (
+    load_tracked_jobs,
+    pretty_size,
+    pretty_time,
+    utilization,
+)
+
+
+def test_utilization_filters_tracked_jobs_by_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workflow_file = tmp_path / "workflow.py"
+    workflow_file.write_text(
+        "from gwf import Workflow\n"
+        "gwf = Workflow()\n"
+        "gwf.target('Align', inputs=[], outputs=['a.txt']) << 'touch a.txt'\n"
+        "gwf.target('Report', inputs=[], outputs=['b.txt']) << 'touch b.txt'\n",
+        encoding="utf-8",
+    )
+    state_directory = tmp_path / ".gwf"
+    state_directory.mkdir()
+    (state_directory / "slurm-backend-tracked.json").write_text(
+        json.dumps({"Align": "12345", "Report": "67890"}), encoding="utf-8"
+    )
+    path, workflow_object = find_workflow(str(workflow_file))
+    context = Context(str(tmp_path), {}, "slurm", path, workflow_object)
+    get_jobs = Mock(return_value=[])
+    monkeypatch.setattr("gwf_utilization.main.get_jobs", get_jobs)
+    result = CliRunner().invoke(
+        utilization, ["Ali*"], obj=context, catch_exceptions=False
+    )
+
+    assert result.exit_code == 0
+    assert "Walltime Used" in result.output
+    get_jobs.assert_called_once_with(["12345"])
 
 
 @pytest.mark.parametrize(
