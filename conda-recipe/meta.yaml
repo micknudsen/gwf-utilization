@@ -22,7 +22,7 @@ requirements:
   run:
     - python >=3.10
     - click
-    - gwf >=2
+    - gwf >=3
     - texttable >=1.4.0
 
 test:
