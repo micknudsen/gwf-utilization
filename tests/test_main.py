@@ -48,10 +48,8 @@ def test_utilization_filters_tracked_jobs_by_target(
     get_jobs.assert_called_once_with(["12345"])
 
 
-@pytest.mark.parametrize("include_all", [False, True])
-def test_utilization_shows_status_and_available_usage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_all: bool
-) -> None:
+@pytest.fixture
+def accounted_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Context:
     workflow_file = tmp_path / "workflow.py"
     workflow_file.write_text(
         "from gwf import Workflow\n"
@@ -74,18 +72,18 @@ def test_utilization_shows_status_and_available_usage(
     header = "JobName|JobID|State|NCPUS|Elapsed|TotalCPU|Timelimit|ReqMem|MaxRSS|NNodes"
     records = {
         "1": (
-            "Done|1|COMPLETED|1|00:00:10|00:00:04|00:01:00|1Gn||1\n"
-            "batch|1.batch|COMPLETED|1|00:00:10|00:00:04||1Gn|512M|1\n"
+            "Done|1|COMPLETED|1|00:08:00|00:06:41|01:40:00|1Gn||1\n"
+            "batch|1.batch|COMPLETED|1|00:08:00|00:06:41||1Gn|512M|1\n"
         ),
         "2": (
-            "Retry|2|COMPLETED|1|00:00:10|00:00:04|00:01:00|1Gn||1\n"
-            "batch|2.batch|COMPLETED|1|00:00:10|00:00:04||1Gn|512M|1\n"
+            "Retry|2|COMPLETED|1|00:10:00|00:06:40|01:40:00|1Gn||1\n"
+            "batch|2.batch|COMPLETED|1|00:10:00|00:06:40||1Gn|512M|1\n"
         ),
         "3": (
-            "Failed|3|TIMEOUT|1|00:01:00|00:00:40|00:01:00|1Gn||1\n"
-            "batch|3.batch|CANCELLED by 1000|1|00:01:00|00:00:40||1Gn|768M|1\n"
+            "Failed|3|TIMEOUT|1|01:40:00|00:06:40|01:40:00|1Gn||1\n"
+            "batch|3.batch|CANCELLED by 1000|1|01:40:00|00:06:40||1Gn|768M|1\n"
         ),
-        "4": "Active|4|RUNNING|1|00:00:08|00:00:00|00:01:00|1Gn||1\n",
+        "4": "Active|4|RUNNING|1|00:00:30|00:00:00|00:01:00|1Gn||1\n",
         "5": "Queued|5|PENDING|1|00:00:00|00:00:00|Partition_Limit|1Gn||0\n",
     }
 
@@ -93,10 +91,17 @@ def test_utilization_shows_status_and_available_usage(
         return subprocess.CompletedProcess(args, 0, f"{header}\n{records[args[-1]]}")
 
     monkeypatch.setattr("gwf_utilization.accounting.subprocess.run", sacct)
+    return context
+
+
+@pytest.mark.parametrize("include_all", [False, True])
+def test_utilization_shows_status_and_available_usage(
+    accounted_workflow: Context, include_all: bool
+) -> None:
     result = CliRunner().invoke(
         utilization,
         ["--all"] if include_all else [],
-        obj=context,
+        obj=accounted_workflow,
         catch_exceptions=False,
     )
 
@@ -115,13 +120,54 @@ def test_utilization_shows_status_and_available_usage(
         assert rows["Failed"][0] == "FAILED (TIMEOUT)"
         assert rows["Failed"][5] == "768.0 MB"
         assert rows["Active"][0] == "RUNNING"
-        assert rows["Active"][3] == "00:00:08"
+        assert rows["Active"][3] == "00:00:30"
         assert rows["Active"][5] == rows["Active"][7] == "-"
         assert rows["Queued"] == ["SUBMITTED"] + ["-"] * 10
         assert rows["New"] == ["SHOULDRUN"] + ["-"] * 10
     else:
         assert set(rows) == {"Done", "Retry"}
         assert rows["Retry"][0] == "COMPLETED"
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ([], ["Done", "Retry"]),
+        (["--sort-direction", "descending"], ["Retry", "Done"]),
+        # Both CPU percentages round to 6.7 in the report.
+        (["--sort-by", "cpu"], ["Retry", "Done"]),
+        (["--all"], ["Done", "Retry", "Active", "Failed", "Queued", "New"]),
+        (
+            ["--all", "--sort-by", "cpu,memory,walltime"],
+            ["Retry", "Failed", "Done", "Active", "Queued", "New"],
+        ),
+        (
+            ["--all", "--sort-by", "memory,walltime", "--sort-direction", "descending"],
+            ["Failed", "Retry", "Done", "Active", "Queued", "New"],
+        ),
+    ],
+)
+def test_utilization_sort_order(accounted_workflow, options, expected) -> None:
+    result = CliRunner().invoke(
+        utilization, options, obj=accounted_workflow, catch_exceptions=False
+    )
+    assert result.exit_code == 0
+    names = [
+        line.split("|")[1].strip()
+        for line in result.output.splitlines()
+        if line.startswith("|")
+    ]
+    assert names == ["Target", *expected]
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [("--sort-by", "cpu,disk"), ("--sort-by", "cpu,"), ("--sort-direction", "down")],
+)
+def test_utilization_rejects_invalid_sort_options(option, value) -> None:
+    result = CliRunner().invoke(utilization, [option, value], obj=object())
+    assert result.exit_code == 2
+    assert f"Invalid value for '{option}'" in result.output
 
 
 @pytest.mark.parametrize(
