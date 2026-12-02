@@ -31,45 +31,53 @@ SLURM_SACCT_COLS = (
 
 @dataclass(frozen=True, slots=True)
 class Job:
-    """Resource allocation and observed usage for one completed Slurm job."""
+    """Resource allocation and observed usage for one Slurm job."""
 
     name: str
-    cores: int
-    nodes: int
-    allocated_time_per_core: int
-    used_walltime: int
-    used_cpu_time: int
-    allocated_memory: int
-    used_memory: int
+    cores: int | None
+    nodes: int | None
+    allocated_time_per_core: int | None
+    used_walltime: int | None
+    used_cpu_time: int | None
+    allocated_memory: int | None
+    used_memory: int | None
+    job_id: str = ""
+    state: str = "COMPLETED"
 
     @property
-    def allocated_cores(self) -> int:
+    def allocated_cores(self) -> int | None:
         """Return the number of CPU cores allocated across all nodes."""
+        if self.cores is None or self.nodes is None:
+            return None
         return self.cores * self.nodes
 
     @property
-    def allocated_cpu_time(self) -> int:
+    def allocated_cpu_time(self) -> int | None:
         """Return the total CPU time allocated for the job, in seconds."""
+        if self.allocated_time_per_core is None or self.cores is None:
+            return None
         return self.allocated_time_per_core * self.cores
 
     @property
-    def walltime_utilization(self) -> float:
+    def walltime_utilization(self) -> float | None:
         """Return used walltime as a percentage of allocated walltime."""
         return _percentage(self.used_walltime, self.allocated_time_per_core)
 
     @property
-    def cpu_utilization(self) -> float:
+    def cpu_utilization(self) -> float | None:
         """Return used CPU time as a percentage of allocated CPU time."""
         return _percentage(self.used_cpu_time, self.allocated_cpu_time)
 
     @property
-    def memory_utilization(self) -> float:
+    def memory_utilization(self) -> float | None:
         """Return peak memory as a percentage of allocated memory."""
         return _percentage(self.used_memory, self.allocated_memory)
 
 
-def _percentage(used: int, allocated: int) -> float:
-    """Calculate a utilization percentage without failing for zero allocations."""
+def _percentage(used: int | None, allocated: int | None) -> float | None:
+    """Calculate a utilization percentage when both measurements are available."""
+    if used is None or allocated is None:
+        return None
     return used / allocated * 100 if allocated else 0.0
 
 
@@ -147,8 +155,26 @@ def _call_sacct_batch(job_ids: Sequence[str]) -> str:
     return "\n".join(line for output in outputs for line in output.splitlines())
 
 
-def get_jobs_from_string(sacct_output: str) -> Iterator[Job]:
-    """Yield completed primary jobs with their corresponding ``.batch`` records.
+def _accounted_time(value: str) -> int | None:
+    if value.lower() in ("", "unknown", "unlimited", "partition_limit"):
+        return None
+    return _seconds(value)
+
+
+def _accounted_memory(value: str, cores: int | None, nodes: int | None) -> int | None:
+    if (
+        not value
+        or (value.endswith("c") and cores is None)
+        or (value.endswith("n") and nodes is None)
+    ):
+        return None
+    return _parse_memory_string(value, cores or 0, nodes or 0)
+
+
+def get_jobs_from_string(
+    sacct_output: str, *, include_incomplete: bool = False
+) -> Iterator[Job]:
+    """Yield primary jobs and any usage available from their batch steps.
 
     Slurm can emit additional step records (such as ``.extern``); those are
     ignored. Array-task records retain the previous behaviour and are skipped.
@@ -169,33 +195,52 @@ def get_jobs_from_string(sacct_output: str) -> Iterator[Job]:
             raise ValueError(f"Malformed sacct row with {len(row)} columns: {row!r}")
         record = dict(zip(columns, row, strict=True))
         job_id = record["JobID"]
-        if record["State"] == "COMPLETED" and JOB_ID_PATTERN.fullmatch(job_id):
+        if JOB_ID_PATTERN.fullmatch(job_id) and (
+            include_incomplete or record["State"] == "COMPLETED"
+        ):
             records[job_id] = record
 
     for job_id, record in records.items():
         if job_id.endswith(".batch"):
             continue
-        batch_record = records.get(f"{job_id}.batch")
-        if batch_record is None:
+        batch_record = records.get(f"{job_id}.batch", {})
+        if not include_incomplete and not batch_record:
             continue
 
-        cores = int(record["NCPUS"])
-        nodes = int(record["NNodes"])
+        # Slurm can append "by <uid>" or a truncation marker to the state.
+        state = record["State"].partition(" ")[0].rstrip("+")
+        cores = int(record["NCPUS"]) if record["NCPUS"] else None
+        nodes = int(record["NNodes"]) if record["NNodes"] else None
+        elapsed = _accounted_time(record["Elapsed"])
+        cpu_time = _accounted_time(record["TotalCPU"])
+        # Accounting can report zero before a job starts or before it records usage.
+        if state in ("RUNNING", "COMPLETING", "SUSPENDED", "STOPPED"):
+            cpu_time = cpu_time or None
+        elif not batch_record and elapsed == 0 and state != "COMPLETED":
+            elapsed = None
+            cpu_time = cpu_time or None
+
         yield Job(
             name=record["JobName"],
             cores=cores,
             nodes=nodes,
-            used_walltime=_seconds(record["Elapsed"]),
-            allocated_time_per_core=_seconds(record["Timelimit"]),
-            used_cpu_time=_seconds(record["TotalCPU"]),
-            allocated_memory=_parse_memory_string(record["ReqMem"], cores, nodes),
-            used_memory=_parse_memory_string(batch_record["MaxRSS"], cores, nodes),
+            used_walltime=elapsed,
+            allocated_time_per_core=_accounted_time(record["Timelimit"]),
+            used_cpu_time=cpu_time,
+            allocated_memory=_accounted_memory(record["ReqMem"], cores, nodes),
+            used_memory=_accounted_memory(batch_record.get("MaxRSS", ""), cores, nodes),
+            job_id=job_id,
+            state=state,
         )
 
 
-def get_jobs(job_ids: Iterable[str]) -> Iterator[Job]:
-    """Return completed accounting records for the supplied Slurm job IDs."""
+def get_jobs(
+    job_ids: Iterable[str], *, include_incomplete: bool = False
+) -> Iterator[Job]:
+    """Return accounting records for the supplied Slurm job IDs."""
     job_id_list = list(job_ids)
     if not job_id_list:
         return iter(())
-    return get_jobs_from_string(_call_sacct_batch(job_id_list))
+    return get_jobs_from_string(
+        _call_sacct_batch(job_id_list), include_incomplete=include_incomplete
+    )
