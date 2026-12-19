@@ -3,7 +3,7 @@ channels:
   - gwforg
   - conda-forge
 dependencies:
-  - python>=3.15.2
+  - python>=3.15.3
   - pip
   - conda-build
   - gwf >=2
